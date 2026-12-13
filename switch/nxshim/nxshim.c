@@ -258,8 +258,15 @@ Result __wrap_threadCreate(Thread *t, ThreadFunc entry, void *arg, void *stack_m
     }
     if (R_FAILED(rc))
         rc = __real_threadCreate(t, thread_start, start, stack_mem, stack_sz, prio, cpuid);
-    if (R_FAILED(rc))
+    if (R_FAILED(rc)) {
+        fprintf(stderr,
+            "[NX THREAD] rc=0x%x module=%u desc=%u stack=%zu core=%d\n",
+            (unsigned)rc,
+            (unsigned)R_MODULE(rc),
+            (unsigned)R_DESCRIPTION(rc),
+            stack_sz, cpuid);
         free(start);
+    }
     return rc;
 }
 
@@ -325,4 +332,223 @@ void nxshim_rumble(bool handheld, u32 styles, float low, float high) {
 // BSD sockets and DNS (libnx's bsd and sfdnsres services), for the game's HTTPS requests.
 int nxshim_net_init(void) {
     return R_SUCCEEDED(socketInitializeDefault()) ? 0 : -1;
+}
+
+
+// OXIDE-NX THREAD MONITOR
+static unsigned nx_created;
+static unsigned nx_joined;
+static unsigned nx_detached;
+static unsigned nx_detach_failed;
+
+static void nx_thread_report(const char *event, int rc) {
+    int saved_errno = errno;
+    fprintf(stderr,
+        "[THREAD MONITOR] %s rc=%d created=%u joined=%u detached=%u detach_failed=%u\n",
+        event, rc,
+        __atomic_load_n(&nx_created, __ATOMIC_RELAXED),
+        __atomic_load_n(&nx_joined, __ATOMIC_RELAXED),
+        __atomic_load_n(&nx_detached, __ATOMIC_RELAXED),
+        __atomic_load_n(&nx_detach_failed, __ATOMIC_RELAXED));
+    errno = saved_errno;
+}
+
+int __real_pthread_create(
+    pthread_t *, const pthread_attr_t *,
+    void *(*)(void *), void *);
+
+int __wrap_pthread_create(
+    pthread_t *t, const pthread_attr_t *attr,
+    void *(*entry)(void *), void *arg) {
+
+    int rc = __real_pthread_create(t, attr, entry, arg);
+
+    if (rc == 0) {
+        unsigned n = __atomic_add_fetch(
+            &nx_created, 1, __ATOMIC_RELAXED);
+        if (n <= 8 || n % 32 == 0)
+            nx_thread_report("CREATE", rc);
+    } else {
+        nx_thread_report("CREATE FAILED", rc);
+    }
+    return rc;
+}
+
+int __real_pthread_join(pthread_t, void **);
+
+int __wrap_pthread_join(pthread_t t, void **ret) {
+    int rc = __real_pthread_join(t, ret);
+    if (rc == 0) {
+        unsigned n = __atomic_add_fetch(
+            &nx_joined, 1, __ATOMIC_RELAXED);
+        if (n <= 8 || n % 32 == 0)
+            nx_thread_report("JOIN", rc);
+    } else {
+        nx_thread_report("JOIN FAILED", rc);
+    }
+    return rc;
+}
+
+int __real_pthread_detach(pthread_t);
+
+
+// OXIDE-NX THREAD REAPER
+#define NX_REAP_MAX 128
+
+static Mutex nx_reap_lock;
+static CondVar nx_reap_cond;
+static pthread_t nx_reap_worker;
+static pthread_t nx_reap_queue[NX_REAP_MAX];
+
+static unsigned nx_reap_pending;
+static int nx_reap_state;
+
+static void *nx_reaper_main(void *arg) {
+    (void)arg;
+    unsigned reaped = 0;
+
+    // Verify the libnx pthread representation before using it.
+    mutexLock(&nx_reap_lock);
+
+    nx_reap_state =
+        ((uintptr_t)pthread_self() ==
+         (uintptr_t)threadGetSelf()) ? 2 : -1;
+
+    condvarWakeAll(&nx_reap_cond);
+    mutexUnlock(&nx_reap_lock);
+
+    if (nx_reap_state != 2) {
+        fprintf(stderr, "[THREAD REAPER] ABI mismatch\n");
+        return NULL;
+    }
+
+    fprintf(stderr, "[THREAD REAPER] Started\n");
+
+    for (;;) {
+        mutexLock(&nx_reap_lock);
+
+        while (nx_reap_pending == 0)
+            condvarWait(&nx_reap_cond, &nx_reap_lock);
+
+        int ready = -1;
+
+        for (unsigned i = 0; i < nx_reap_pending; i++) {
+            Thread *native =
+                (Thread *)(uintptr_t)nx_reap_queue[i];
+
+            Result rc = svcWaitSynchronizationSingle(
+                native->handle, 0);
+
+            if (R_SUCCEEDED(rc)) {
+                ready = (int)i;
+                break;
+            }
+        }
+
+        if (ready < 0) {
+            condvarWaitTimeout(
+                &nx_reap_cond,
+                &nx_reap_lock,
+                20000000ULL);
+            mutexUnlock(&nx_reap_lock);
+            continue;
+        }
+
+        pthread_t finished = nx_reap_queue[ready];
+
+        nx_reap_queue[ready] =
+            nx_reap_queue[--nx_reap_pending];
+
+        mutexUnlock(&nx_reap_lock);
+
+        int rc = __wrap_pthread_join(finished, NULL);
+
+        if (rc == 0) {
+            reaped++;
+
+            if (reaped <= 8 || reaped % 32 == 0)
+                fprintf(stderr,
+                    "[THREAD REAPER] reclaimed=%u\n",
+                    reaped);
+        } else {
+            fprintf(stderr,
+                "[THREAD REAPER] join failed rc=%d\n",
+                rc);
+        }
+    }
+
+    return NULL;
+}
+
+static int nx_detach_compat(pthread_t t) {
+    int rc = __real_pthread_detach(t);
+
+    if (rc != ENOSYS)
+        return rc;
+
+    if ((uintptr_t)t == 0 ||
+        (uintptr_t)t == UINTPTR_MAX)
+        return EINVAL;
+
+    mutexLock(&nx_reap_lock);
+
+    if (nx_reap_state == 0) {
+        nx_reap_state = 1;
+
+        rc = __real_pthread_create(
+            &nx_reap_worker,
+            NULL,
+            nx_reaper_main,
+            NULL);
+
+        if (rc != 0) {
+            nx_reap_state = 0;
+            mutexUnlock(&nx_reap_lock);
+            return rc;
+        }
+    }
+
+    while (nx_reap_state == 1)
+        condvarWait(&nx_reap_cond, &nx_reap_lock);
+
+    if (nx_reap_state != 2) {
+        mutexUnlock(&nx_reap_lock);
+        return ENOSYS;
+    }
+
+    for (unsigned i = 0; i < nx_reap_pending; i++) {
+        if (nx_reap_queue[i] == t) {
+            mutexUnlock(&nx_reap_lock);
+            return EINVAL;
+        }
+    }
+
+    if (nx_reap_pending >= NX_REAP_MAX) {
+        mutexUnlock(&nx_reap_lock);
+        return EAGAIN;
+    }
+
+    nx_reap_queue[nx_reap_pending++] = t;
+    condvarWakeOne(&nx_reap_cond);
+
+    mutexUnlock(&nx_reap_lock);
+    return 0;
+}
+
+int __wrap_pthread_detach(pthread_t t) {
+    int rc = nx_detach_compat(t);
+    unsigned n;
+
+    if (rc == 0) {
+        n = __atomic_add_fetch(
+            &nx_detached, 1, __ATOMIC_RELAXED);
+    } else {
+        n = __atomic_add_fetch(
+            &nx_detach_failed, 1, __ATOMIC_RELAXED);
+    }
+
+    if (n <= 8 || n % 32 == 0)
+        nx_thread_report("DETACH", rc);
+
+    return rc;
 }

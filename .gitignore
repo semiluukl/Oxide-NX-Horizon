@@ -34,3 +34,13 @@
 
 # Release-only compiled original exporter bundle.
 /exporters/
+
+# Oxide-NX backups
+*-backup
+*.backup
+
+# Build outputs
+/target/
+*.nro
+*.elf
+*.log
